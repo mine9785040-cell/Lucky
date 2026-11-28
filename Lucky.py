@@ -1,25 +1,20 @@
-from datetime import datetime, timedelta, timezone
 import os
 import random
-import re
 import string
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, urlparse
-
-from flask import Flask, jsonify, request
-import requests
+from datetime import datetime, timedelta, timezone
 import websocket
+from flask import Flask, jsonify
 
 # ==================== ACCOUNTS IMPORT ====================
 try:
-  from accounts import ACCOUNTS
-
-  print(f"✅ accounts.py loaded! Total accounts: {len(ACCOUNTS)}")
+    from accounts import ACCOUNTS
+    print(f"✅ accounts.py loaded! Total accounts: {len(ACCOUNTS)}")
 except ImportError:
-  print("❌ accounts.py not found! Please create accounts.py with ACCOUNTS list.")
-  sys.exit(1)
+    print("❌ accounts.py not found! Please create accounts.py with ACCOUNTS list.")
+    sys.exit(1)
 
 # ==================== CONFIG ====================
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -28,574 +23,50 @@ RESTART_MINUTE = int(os.environ.get("RESTART_MINUTE", 0))
 RESTART_GAP = int(os.environ.get("RESTART_GAP", 15))
 RECONNECT_DELAY = int(os.environ.get("RECONNECT_DELAY", 5))
 
-DEFAULT_ROOM_ID = "C_2124079957529295744_V2_IN_0_IN"
-DEFAULT_ROOM_TOKEN = "xLNAC3veuUjd2dZXtOtilJ197z8JtI3mXbrskslK_1tWKhSZxyUHJVz1RX_SyzQHmZi3DruB6LGvLGCIQsVdeqWJxOVSjex4Kh0Isovu6txhu6S7fEvjyrA="
+DEFAULT_ROOM_ID = "C_1988950122406508032_V2_IN_0_IN"
+DEFAULT_ROOM_TOKEN = "_R9ui9JGGhXQnFdV_NbKp00xtAKSOSCOLyWy-XstuWeZw64K0HU0WAgmBiO-lC-hj-3kcmoJGiI52DtfmCekZy2Ke9neCaaEImC9qTubXCbvwtoms4-ifsepu896spyj9Y5KBEFg2utrrG2tAi4dflPk4atkrMOxBNrE0xmx3Pu1S2FzSBwxGbSlfwI8-XRDMQ79GzKyLSA="
 BASE_ONLINE_FRAME_HEX = (
-    "0A29500118002205656E5F696E3A004800320010B7C19ED586340A0D696B78645F6F6E6C696E655F6442002A7C180122760A06726F6F6D6964126C435F323132343037393935373532393239353734345F56325F494E5F305F494E7C636861747C3137383834393537333231303832373736333534317C307C347C7C327C7C7C7C307C307C307C307C317C2D317C307C307C307C307C7C7C307C7C7C317C307C307C307C7C7C7C7C10001003"
+    "0A500A1B6E65742E696861676F2E6F6E6C696E652E7372762E6F6E6C696E6510C287CECBA234"
+    "18002205656E5F696E32003A14426173654F6E6C696E652E4865617274426561744205302E30"
+    "2E304801500010001A920110001800228B010A06726F6F6D6964128001435F32313138363632"
+    "3333373330303735373337365F56325F494E5F305F494E7C636861747C313739353737393335"
+    "3832313832313939373039337C307C347C7C327C7C7C7C307C307C307C307C317C337C307C31"
+    "353030337C307C307C7C7C307C636F6D2E6C6976652E70617274797C7C317C307C7C317C7C7C"
+    "7C7C7C"
 )
 WS_URL = "wss://i-875.olaparty.com/ikxd_cproxy"
-ROOM_URL_MAP = {}
 
 # ==================== GLOBAL STATE ====================
 active_bots = []
 bots_lock = threading.Lock()
-state_lock = threading.Lock()
+restart_lock = threading.Lock()
 last_restart_time = None
 restart_in_progress = False
-current_target_room_id = os.environ.get("ROOM_ID", DEFAULT_ROOM_ID)
-current_target_room_token = os.environ.get("ROOM_TOKEN", DEFAULT_ROOM_TOKEN)
-current_target_link = None
-
-
-# ==================== LOGGING & HELPERS ====================
-os.makedirs("logs", exist_ok=True)
-
-
-def log_message(uid, msg):
-  ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
-  line = f"[{ts}] {msg}\n"
-  print(f"📩 [{uid}] {msg[:200]}...")
-  try:
-    with open(f"logs/{uid}.txt", "a", encoding="utf-8") as f:
-      f.write(line)
-  except Exception:
-    pass
-
-
-def generate_device_id():
-  return "".join(random.choices(string.hexdigits.lower(), k=32))
-
-
-def extract_room_id_from_text(text):
-  if not text:
-    return None
-  s = str(text)
-  m = re.search(r"(C_\d+_[A-Za-z0-9_]+)", s)
-  if m:
-    return m.group(1)
-  try:
-    parsed = urlparse(s)
-    qs = parse_qs(parsed.query)
-    for key in ("room_id", "roomId", "cid", "channel_id", "channelId"):
-      if key in qs and qs[key]:
-        val = qs[key][0].strip()
-        if val:
-          return val
-  except Exception:
-    pass
-  return None
-
-
-def resolve_room_link(link):
-  raw = (link or "").strip()
-  if not raw:
-    return None
-  if raw.startswith("C_"):
-    return raw
-  if raw in ROOM_URL_MAP:
-    return ROOM_URL_MAP[raw]
-
-  direct = extract_room_id_from_text(raw)
-  if direct:
-    ROOM_URL_MAP[raw] = direct
-    return direct
-
-  try:
-    resp = requests.get(
-        raw,
-        allow_redirects=True,
-        timeout=12,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 11; Pixel 4) AppleWebKit/537.36"
-                " Chrome/93.0 Mobile Safari/537.36"
-            )
-        },
-    )
-    for candidate in (resp.url, resp.text):
-      found = extract_room_id_from_text(candidate)
-      if found:
-        ROOM_URL_MAP[raw] = found
-        return found
-  except Exception as e:
-    log_message("SERVER", f"⚠️ Link resolve error for {raw}: {e}")
-
-  return None
-
-
-def build_base_online_frame(uid):
-  try:
-    clean_hex = "".join(BASE_ONLINE_FRAME_HEX.split()).upper()
-    old_uid_hex = b"1786255293228560621211".hex().upper()
-    new_uid_hex = str(uid).encode("utf-8").hex().upper()
-    if len(old_uid_hex) != len(new_uid_hex):
-      log_message(
-          uid, "⚠️ Base online UID length mismatch; keeping raw/replaced hex."
-      )
-    updated_hex = clean_hex.replace(old_uid_hex, new_uid_hex)
-    return bytes.fromhex(updated_hex)
-  except Exception as e:
-    log_message(uid, f"⚠️ Base online frame error: {e}")
-    return None
-
-
-def replace_room_in_hex(hex_string, new_room_id, uid=None):
-  if not hex_string:
-    return None
-  clean_hex = "".join(str(hex_string).split()).upper()
-  old_room_hex = DEFAULT_ROOM_ID.encode("utf-8").hex().upper()
-  new_room_hex = str(new_room_id).encode("utf-8").hex().upper()
-  if old_room_hex in clean_hex and len(old_room_hex) != len(new_room_hex) and uid:
-    log_message(
-        uid, "⚠️ Room ID length changed; raw hex replace may affect protobuf length."
-    )
-  updated_hex = clean_hex.replace(old_room_hex, new_room_hex)
-  try:
-    return bytes.fromhex(updated_hex)
-  except Exception:
-    return None
-
-
-def replace_room_and_token(hex_string, new_room_id, new_token, uid=None):
-  if not hex_string:
-    return None
-  clean_hex = "".join(str(hex_string).split()).upper()
-  old_room_hex = DEFAULT_ROOM_ID.encode("utf-8").hex().upper()
-  new_room_hex = str(new_room_id).encode("utf-8").hex().upper()
-  old_token_hex = DEFAULT_ROOM_TOKEN.encode("utf-8").hex().upper()
-  new_token_hex = str(new_token).encode("utf-8").hex().upper()
-
-  if old_room_hex in clean_hex and len(old_room_hex) != len(new_room_hex) and uid:
-    log_message(
-        uid, "⚠️ Room ID length changed; raw hex replace may affect protobuf length."
-    )
-  if (
-      new_token
-      and old_token_hex in clean_hex
-      and len(old_token_hex) != len(new_token_hex)
-      and uid
-  ):
-    log_message(
-        uid,
-        "⚠️ Room token length changed; raw hex replace may affect protobuf length.",
-    )
-
-  clean_hex = clean_hex.replace(old_room_hex, new_room_hex)
-  if new_token:
-    clean_hex = clean_hex.replace(old_token_hex, new_token_hex)
-  try:
-    return bytes.fromhex(clean_hex)
-  except Exception:
-    return None
-
-
-# ==================== BOT CLASS (24/7 LOOP + HEARTBEATS) ====================
-class OlaPartyBot:
-
-  def __init__(self, account, room_id, room_token):
-    self.account = account
-    self.uid = account.get("uid", "unknown")
-    self.auth_token = account.get("auth_token", "")
-    self.join_hex = account.get("join_frame_hex", "")
-    self.online_room_hex = account.get("online_room_frame_hex", "")
-    self.room_id = room_id
-    self.room_token = room_token
-    self.device_id = account.get("device_id") or generate_device_id()
-
-    self.ws = None
-    self.running = True
-    self.connected = False
-    self.session_stop = threading.Event()
-    self.bot_lock = threading.Lock()
-    self.reconnect_scheduled = False
-
-    self.join_frame = None
-    self.base_online_frame = None
-    self.room_online_frame = None
-    self.prepare_frames()
-
-  def prepare_frames(self):
-    try:
-      self.join_frame = replace_room_and_token(
-          self.join_hex, self.room_id, self.room_token, self.uid
-      )
-      self.base_online_frame = build_base_online_frame(self.uid)
-      self.room_online_frame = replace_room_in_hex(
-          self.online_room_hex, self.room_id, self.uid
-      )
-      if self.join_frame and self.base_online_frame and self.room_online_frame:
-        log_message(self.uid, f"✅ Frames prepared for room: {self.room_id}")
-        return True
-      log_message(self.uid, "❌ Missing or invalid frame data")
-      return False
-    except Exception as e:
-      log_message(self.uid, f"❌ Frame error: {e}")
-      return False
-
-  def switch_room(self, new_room_id, new_room_token=None):
-    with self.bot_lock:
-      self.room_id = new_room_id
-      if new_room_token:
-        self.room_token = new_room_token
-      if not self.prepare_frames():
-        return False
-
-      if self.connected and self.ws:
-        ok_join = self._safe_send_binary(
-            self.ws, self.join_frame, "Switch Join Frame"
-        )
-        time.sleep(0.3)
-        ok_room = self._safe_send_binary(
-            self.ws, self.room_online_frame, "Switch Room Online Frame"
-        )
-        log_message(
-            self.uid,
-            f"🚪 Switched to room {self.room_id} (join={ok_join},"
-            f" room_online={ok_room})",
-        )
-        return bool(ok_join and ok_room)
-
-      # Reconnect if not currently connected
-      self.session_stop.set()
-      if self.ws:
-        try:
-          self.ws.close()
-        except Exception:
-          pass
-      return True
-
-  def _safe_send_binary(self, ws, data, label):
-    if (
-        not self.running
-        or self.session_stop.is_set()
-        or not self.connected
-        or not ws
-        or not data
-    ):
-      return False
-    try:
-      ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
-      return True
-    except Exception as e:
-      log_message(self.uid, f"{label} send error: {e}")
-      self.connected = False
-      self.session_stop.set()
-      return False
-
-  def on_open(self, ws):
-    with self.bot_lock:
-      self.session_stop.clear()
-      self.connected = True
-      self.reconnect_scheduled = False
-
-    print(f"✅ [{self.uid}] Connected!")
-    log_message(self.uid, f"Connected to room: {self.room_id}")
-
-    if not self._safe_send_binary(ws, self.join_frame, "Join Frame"):
-      return
-    print(f"🚀 [{self.uid}] Sent Join Frame")
-
-    if self.session_stop.wait(0.5):
-      return
-    if not self._safe_send_binary(ws, self.base_online_frame, "Base Online Frame"):
-      return
-    print(f"🟢 [{self.uid}] Sent Base Online Frame")
-
-    if self.session_stop.wait(0.3):
-      return
-    if not self._safe_send_binary(ws, self.room_online_frame, "Room Online Frame"):
-      return
-    print(f"🔵 [{self.uid}] Sent Room Online Frame")
-
-    self.start_heartbeats(ws, self.session_stop)
-
-  def start_heartbeats(self, ws, stop_event):
-    def base_heartbeat():
-      while self.running and not stop_event.is_set():
-        if stop_event.wait(25):
-          break
-        if not self._safe_send_binary(
-            ws, self.base_online_frame, "Base Heartbeat"
-        ):
-          break
-
-    def room_heartbeat():
-      while self.running and not stop_event.is_set():
-        if stop_event.wait(20):
-          break
-        if not self._safe_send_binary(
-            ws, self.room_online_frame, "Room Heartbeat"
-        ):
-          break
-
-    threading.Thread(target=base_heartbeat, daemon=True).start()
-    threading.Thread(target=room_heartbeat, daemon=True).start()
-    print(f"💓 [{self.uid}] Heartbeats started (Base: 25s, Room: 20s)")
-    log_message(self.uid, "Heartbeats started")
-
-  def on_message(self, ws, msg):
-    try:
-      if isinstance(msg, bytes):
-        log_message(self.uid, f"BINARY: {msg.hex()[:300]}...")
-      else:
-        log_message(self.uid, f"TEXT: {str(msg)[:300]}")
-    except Exception:
-      pass
-
-  def on_ping(self, ws, data):
-    try:
-      if self.running and not self.session_stop.is_set():
-        ws.send(data, opcode=websocket.ABNF.OPCODE_PONG)
-    except Exception:
-      pass
-
-  def on_error(self, ws, err):
-    print(f"⚠️ [{self.uid}] Error: {err}")
-    log_message(self.uid, f"Error: {err}")
-    self.connected = False
-    self.session_stop.set()
-
-  def on_close(self, ws, close_status_code, close_msg):
-    print(f"❌ [{self.uid}] Disconnected (code={close_status_code})")
-    log_message(
-        self.uid, f"Disconnected (code={close_status_code}, msg={close_msg})"
-    )
-    self.connected = False
-    self.session_stop.set()
-    self.schedule_reconnect()
-
-  def schedule_reconnect(self):
-    if not self.running:
-      return
-    with self.bot_lock:
-      if self.reconnect_scheduled:
-        return
-      self.reconnect_scheduled = True
-
-    def _worker():
-      print(f"🔄 [{self.uid}] Reconnecting in {RECONNECT_DELAY} seconds...")
-      log_message(self.uid, f"Reconnecting in {RECONNECT_DELAY}s...")
-      time.sleep(RECONNECT_DELAY)
-      with self.bot_lock:
-        self.reconnect_scheduled = False
-      if self.running:
-        self.start()
-
-    threading.Thread(target=_worker, daemon=True).start()
-
-  def start(self):
-    if not self.running:
-      return
-    if not (self.join_frame and self.base_online_frame and self.room_online_frame):
-      if not self.prepare_frames():
-        print(f"❌ [{self.uid}] Cannot start")
-        return
-
-    headers = {
-        "X-Auth-Token": self.auth_token,
-        "X-DeviceId": self.device_id,
-        "X-DeviceType": "Google Pixel 4",
-        "X-App-Name": "olaparty",
-        "X-OsType": "android",
-        "X-CpuArch": "aarch64",
-        "X-App-Channel": "official",
-        "X-Sdk-Ver": "30",
-        "X-SimCIso": "in",
-        "X-Client-Net": "1",
-        "X-BuildCode": "3185",
-        "X-App-LastVer": "",
-        "X-Apk-Abi": "abi64",
-        "X-Lang": "en_in",
-        "X-App-Ver": "52303",
-        "X-App-Real-Ver": "52303",
-        "X-Os-Ver": "11",
-        "X-Pcid": f"115292150462477{str(self.uid)[-4:]}",
-        "X-Request-WsId": str(int(time.time() * 1000)),
-        "X-Last-Seqid": "0",
-        "Origin": "https://i-875.olaparty.com",
-        "User-Agent": (
-            "com.live.party/3185 (Linux; U; Android 11; en_IN; Pixel 4;"
-            " Build/RD2A.211001.002; Cronet/93.0.4533.0)"
-        ),
-    }
-
-    try:
-      self.ws = websocket.WebSocketApp(
-          WS_URL,
-          header=headers,
-          on_open=self.on_open,
-          on_message=self.on_message,
-          on_ping=self.on_ping,
-          on_error=self.on_error,
-          on_close=self.on_close,
-      )
-      self.ws.run_forever(ping_interval=20, ping_timeout=10)
-    except Exception as e:
-      print(f"⚠️ [{self.uid}] Connection error: {e}")
-      log_message(self.uid, f"Connection error: {e}")
-      self.connected = False
-      self.session_stop.set()
-      if self.running:
-        self.schedule_reconnect()
-
-  def stop(self):
-    self.running = False
-    self.connected = False
-    self.session_stop.set()
-    if self.ws:
-      try:
-        self.ws.close()
-      except Exception:
-        pass
-    print(f"🛑 [{self.uid}] Stopped")
-    log_message(self.uid, "Bot stopped")
-
-
-# ==================== BOT MANAGER & ROOM SWITCH ====================
-def switch_all_bots_to_room(new_room_id, new_room_token=None, link=None):
-  global current_target_room_id, current_target_room_token, current_target_link
-
-  with state_lock:
-    current_target_room_id = new_room_id
-    if new_room_token:
-      current_target_room_token = new_room_token
-    current_target_link = link
-
-  with bots_lock:
-    bots_copy = list(active_bots)
-
-  def _worker():
-    print(f"🚪 Switching {len(bots_copy)} bots to room: {new_room_id}")
-    for b in bots_copy:
-      try:
-        b.switch_room(new_room_id, new_room_token=new_room_token)
-        time.sleep(0.4)
-      except Exception as e:
-        log_message(b.uid, f"⚠️ Room switch error: {e}")
-
-  threading.Thread(target=_worker, daemon=True).start()
-
-
-def create_and_start_bots():
-  global active_bots
-
-  with state_lock:
-    room_id = current_target_room_id
-    room_token = current_target_room_token
-
-  try:
-    bot_count = int(os.environ.get("BOT_COUNT", len(ACCOUNTS)))
-    if bot_count < 1 or bot_count > len(ACCOUNTS):
-      bot_count = len(ACCOUNTS)
-  except Exception:
-    bot_count = len(ACCOUNTS)
-
-  selected_accounts = ACCOUNTS[:bot_count]
-  print(f"📍 Room ID: {room_id}")
-  print(f"🤖 Starting {bot_count} bots...")
-
-  new_bots = []
-  for idx, acc in enumerate(selected_accounts, 1):
-    uid = acc.get("uid", f"acc_{idx}")
-    print(f"🔄 Bot {idx}/{bot_count} (UID: {uid}) starting...")
-    bot = OlaPartyBot(acc, room_id, room_token)
-    threading.Thread(target=bot.start, daemon=True).start()
-    new_bots.append(bot)
-    time.sleep(3)
-
-  with bots_lock:
-    active_bots = new_bots
-
-  print(f"✅ {len(new_bots)} bots deployed\n")
-
-
-def stop_all_bots():
-  with bots_lock:
-    old = list(active_bots)
-  print(f"🛑 Stopping {len(old)} bots...")
-  for b in old:
-    try:
-      b.stop()
-    except Exception as e:
-      print(f"⚠️ stop error for {b.uid}: {e}")
-  time.sleep(3)
-
-
-def restart_all_bots(trigger="auto"):
-  global last_restart_time, restart_in_progress
-  if restart_in_progress:
-    print("⚠️ Restart already in progress, skipping...")
-    return
-
-  restart_in_progress = True
-  try:
-    print("\n" + "=" * 70)
-    print(
-        f"♻️  RESTARTING ALL BOTS ({trigger.upper()}) @"
-        f" {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}"
-    )
-    print("=" * 70)
-
-    stop_all_bots()
-    print(f"⏳ Waiting {RESTART_GAP}s before restart...")
-    time.sleep(RESTART_GAP)
-    create_and_start_bots()
-        last_restart_time = datetime.now(IST)
-    print(
-        f"✅ Restart complete @ "
-        f"{last_restart_time.strftime('%Y-%m-%d %H:%M:%S')} IST"
-    )
-    print("=" * 70 + "\n")
-  except Exception as e:
-    print(f"❌ Restart error: {e}")
-  finally:
-    restart_in_progress = False
 
 
 def get_next_restart_time():
-  now = datetime.now(IST)
-  target = now.replace(
-      hour=RESTART_HOUR, minute=RESTART_MINUTE, second=0, microsecond=0
-  )
-  if target <= now:
-    target += timedelta(days=1)
-  return target
+    now = datetime.now(IST)
+    target = now.replace(hour=RESTART_HOUR, minute=RESTART_MINUTE, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
 
 
-def auto_restart_scheduler():
-  print(
-      f"⏰ Auto-restart scheduler started. Daily at"
-      f" {RESTART_HOUR:02d}:{RESTART_MINUTE:02d} IST"
-  )
-  while True:
-    try:
-      next_run = get_next_restart_time()
-      wait_seconds = (next_run - datetime.now(IST)).total_seconds()
-      while wait_seconds > 0:
-        chunk = min(60, wait_seconds)
-        time.sleep(chunk)
-        wait_seconds -= chunk
-      now = datetime.now(IST)
-      if now.hour == RESTART_HOUR and now.minute == RESTART_MINUTE:
-        break
-      restart_all_bots(trigger="auto-4am")
-    except Exception as e:
-      print(f"⚠️ Scheduler error: {e}, retrying in 60s")
-      time.sleep(60)
+def is_restarting():
+    with restart_lock:
+        return restart_in_progress
 
 
 # ==================== FLASK SERVER ====================
 app = Flask(__name__)
 
 
-@app.route("/")
+@app.route("/join")
 def home():
-  with bots_lock:
-    total = len(active_bots)
-    connected = sum(1 for b in active_bots if b.connected)
-  with state_lock:
-    cur_room = current_target_room_id
-  return f"""
+    with bots_lock:
+        total = len(active_bots)
+        connected = sum(1 for b in active_bots if b.connected)
+    return f"""
     <html>
         <head><title>OlaParty Bot</title>
         <style>
@@ -610,7 +81,6 @@ def home():
                 <h1>🤖 OlaParty Bot</h1>
                 <p>Status: <span class="status">✅ Running</span></p>
                 <p>Total Bots: <b>{total}</b> | Connected: <b>{connected}</b></p>
-                <p>Current Room ID: <b>{cur_room}</b></p>
                 <p>Next auto-restart: <b>{RESTART_HOUR:02d}:{RESTART_MINUTE:02d} IST (daily)</b></p>
                 <p>
                     <a href="/status">📊 Status</a> &nbsp;|&nbsp;
@@ -624,120 +94,463 @@ def home():
 
 @app.route("/status")
 def status():
-  with bots_lock:
-    total = len(active_bots)
-    connected = sum(1 for b in active_bots if b.connected)
-    bots_info = [
-        {"uid": b.uid, "connected": b.connected, "room_id": b.room_id}
-        for b in active_bots
-    ]
-  with state_lock:
-    cur_room = current_target_room_id
-    cur_link = current_target_link
-  return jsonify({
-      "status": "running",
-      "total_bots": total,
-      "connected_bots": connected,
-      "current_room_id": cur_room,
-      "current_link": cur_link,
-      "bots": bots_info,
-      "restart_in_progress": restart_in_progress,
-      "last_restart_time": (
-          last_restart_time.isoformat() if last_restart_time else None
-      ),
-      "next_restart_ist": get_next_restart_time().isoformat(),
-      "restart_hour_ist": RESTART_HOUR,
-      "restart_minute_ist": RESTART_MINUTE,
-      "timestamp": datetime.now(IST).isoformat(),
-  })
+    with bots_lock:
+        total = len(active_bots)
+        connected = sum(1 for b in active_bots if b.connected)
+    return jsonify({
+        "status": "running",
+        "total_bots": total,
+        "connected_bots": connected,
+        "restart_in_progress": is_restarting(),
+        "last_restart_time": last_restart_time.isoformat() if last_restart_time else None,
+        "next_restart_ist": get_next_restart_time().isoformat(),
+        "restart_hour_ist": RESTART_HOUR,
+        "restart_minute_ist": RESTART_MINUTE,
+        "timestamp": datetime.now(IST).isoformat(),
+    })
 
 
 @app.route("/health")
 def health():
-  return "OK", 200
+    return "OK", 200
 
 
-@app.route("/join", methods=["GET", "POST"])
-def join_by_link():
-  data = request.get_json(silent=True) or {}
-  link = (request.args.get("url") or data.get("url") or "").strip()
-  direct_room_id = (
-      request.args.get("room_id") or data.get("room_id") or ""
-  ).strip()
-  token = (
-      request.args.get("token")
-      or data.get("room_token")
-      or data.get("token")
-      or ""
-  ).strip() or None
-
-  resolved_room = direct_room_id or resolve_room_link(link)
-  if not resolved_room:
-    return (
-        jsonify({
-            "ok": False,
-            "error": (
-                "Could not resolve room_id from link. Pass room_id directly or"
-                " check link redirect."
-            ),
-            "link": link,
-        }),
-        400,
-    )
-
-  switch_all_bots_to_room(resolved_room, new_room_token=token, link=link or None)
-  return jsonify({
-      "ok": True,
-      "link": link,
-      "resolved_room_id": resolved_room,
-      "message": "Switching active bots to room.",
-  })
-
-
-@app.route("/restart", methods=["GET", "POST"])
+@app.route("/restart")
 def manual_restart():
-  threading.Thread(
-      target=restart_all_bots, args=("manual",), daemon=True
-  ).start()
-  return jsonify({
-      "ok": True,
-      "message": "Restart triggered. Check /status in 30 seconds.",
-      "triggered_at": datetime.now(IST).isoformat(),
-  })
+    threading.Thread(target=restart_all_bots, args=("manual",), daemon=True).start()
+    return jsonify({
+        "ok": True,
+        "message": "Restart triggered. Check /status in 30 seconds.",
+        "triggered_at": datetime.now(IST).isoformat(),
+    })
 
 
 def keep_alive():
-  port = int(os.environ.get("PORT", 10000))
-  app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+# ==================== LOGGING & HELPERS ====================
+os.makedirs("logs", exist_ok=True)
+
+
+def log_message(uid, msg):
+    ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}\n"
+    print(f"📩 [{uid}] {str(msg)[:200]}")
+    try:
+        with open(f"logs/{uid}.txt", "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def generate_device_id():
+    return "".join(random.choices(string.hexdigits.lower(), k=32))
+
+
+def build_base_online_frame(uid):
+    try:
+        clean_hex = "".join(BASE_ONLINE_FRAME_HEX.split()).upper()
+        old_uid_hex = b"1786255293228560621211".hex().upper()
+        new_uid_hex = str(uid).encode("utf-8").hex().upper()
+        if len(old_uid_hex) != len(new_uid_hex):
+            log_message(uid, "⚠️ Base online UID length mismatch; keeping raw/replaced hex.")
+        updated_hex = clean_hex.replace(old_uid_hex, new_uid_hex)
+        return bytes.fromhex(updated_hex)
+    except Exception as e:
+        log_message(uid, f"⚠️ Base online frame error: {e}")
+        return None
+
+
+def replace_room_in_hex(hex_string, new_room_id, uid=None):
+    if not hex_string:
+        return None
+    clean_hex = "".join(str(hex_string).split()).upper()
+    old_room_hex = DEFAULT_ROOM_ID.encode("utf-8").hex().upper()
+    new_room_hex = str(new_room_id).encode("utf-8").hex().upper()
+    if old_room_hex in clean_hex and len(old_room_hex) != len(new_room_hex) and uid:
+        log_message(uid, "⚠️ Room ID length changed; raw hex replace may affect protobuf length.")
+    updated_hex = clean_hex.replace(old_room_hex, new_room_hex)
+    try:
+        return bytes.fromhex(updated_hex)
+    except Exception:
+        return None
+
+
+def replace_room_and_token(hex_string, new_room_id, new_token, uid=None):
+    if not hex_string:
+        return None
+    clean_hex = "".join(str(hex_string).split()).upper()
+    old_room_hex = DEFAULT_ROOM_ID.encode("utf-8").hex().upper()
+    new_room_hex = str(new_room_id).encode("utf-8").hex().upper()
+    old_token_hex = DEFAULT_ROOM_TOKEN.encode("utf-8").hex().upper()
+    new_token_hex = str(new_token).encode("utf-8").hex().upper()
+
+    if old_room_hex in clean_hex and len(old_room_hex) != len(new_room_hex) and uid:
+        log_message(uid, "⚠️ Room ID length changed; raw hex replace may affect protobuf length.")
+    if new_token and old_token_hex in clean_hex and len(old_token_hex) != len(new_token_hex) and uid:
+        log_message(uid, "⚠️ Room token length changed; raw hex replace may affect protobuf length.")
+
+    clean_hex = clean_hex.replace(old_room_hex, new_room_hex)
+    if new_token:
+        clean_hex = clean_hex.replace(old_token_hex, new_token_hex)
+    try:
+        return bytes.fromhex(clean_hex)
+    except Exception:
+        return None
+
+
+# ==================== BOT CLASS (24/7 LOOP + HEARTBEATS) ====================
+class OlaPartyBot:
+    def __init__(self, account, room_id, room_token):
+        self.account = account
+        self.uid = account.get("uid", "unknown")
+        self.auth_token = account.get("auth_token", "")
+        self.join_hex = account.get("join_frame_hex", "")
+        self.online_room_hex = account.get("online_room_frame_hex", "")
+        self.room_id = room_id
+        self.room_token = room_token
+        self.device_id = account.get("device_id") or generate_device_id()
+
+        self.ws = None
+        self.ws_lock = threading.Lock()
+        self.running = True
+        self.connected = False
+        self.session_stop = threading.Event()
+        self.state_lock = threading.Lock()
+        self.reconnect_scheduled = False
+
+        self.join_frame = None
+        self.base_online_frame = None
+        self.room_online_frame = None
+        self.prepare_frames()
+
+    def prepare_frames(self):
+        try:
+            self.join_frame = replace_room_and_token(
+                self.join_hex, self.room_id, self.room_token, self.uid
+            )
+            self.base_online_frame = build_base_online_frame(self.uid)
+            self.room_online_frame = replace_room_in_hex(
+                self.online_room_hex, self.room_id, self.uid
+            )
+            if self.join_frame and self.base_online_frame and self.room_online_frame:
+                log_message(self.uid, "✅ All frames prepared")
+                return True
+            log_message(self.uid, "❌ Missing or invalid frame data")
+            return False
+        except Exception as e:
+            log_message(self.uid, f"❌ Frame error: {e}")
+            return False
+
+    def _safe_send_binary(self, ws, data, label):
+        if not self.running or self.session_stop.is_set() or not self.connected or not ws or not data:
+            return False
+        with self.ws_lock:
+            if not self.running or self.session_stop.is_set() or not self.connected or self.ws is not ws:
+                return False
+            try:
+                ws.send(data, opcode=websocket.ABNF.OPCODE_BINARY)
+                return True
+            except Exception as e:
+                log_message(self.uid, f"{label} send error: {e}")
+                self.connected = False
+                self.session_stop.set()
+                return False
+
+    def on_open(self, ws):
+        with self.state_lock:
+            if not self.running:
+                return
+            self.session_stop.clear()
+            self.connected = True
+            self.reconnect_scheduled = False
+
+        print(f"✅ [{self.uid}] Connected!")
+        log_message(self.uid, f"Connected to room: {self.room_id}")
+
+        if not self._safe_send_binary(ws, self.join_frame, "Join Frame"):
+            return
+        print(f"🚀 [{self.uid}] Sent Join Frame")
+
+        if self.session_stop.wait(0.5):
+            return
+        if not self._safe_send_binary(ws, self.base_online_frame, "Base Online Frame"):
+            return
+        print(f"🟢 [{self.uid}] Sent Base Online Frame")
+
+        if self.session_stop.wait(0.3):
+            return
+        if not self._safe_send_binary(ws, self.room_online_frame, "Room Online Frame"):
+            return
+        print(f"🔵 [{self.uid}] Sent Room Online Frame")
+
+        self.start_heartbeats(ws, self.session_stop)
+
+    def start_heartbeats(self, ws, stop_event):
+        def base_heartbeat():
+            while self.running and not stop_event.is_set():
+                if stop_event.wait(25):
+                    break
+                if not self._safe_send_binary(ws, self.base_online_frame, "Base Heartbeat"):
+                    break
+
+        def room_heartbeat():
+            while self.running and not stop_event.is_set():
+                if stop_event.wait(20):
+                    break
+                if not self._safe_send_binary(ws, self.room_online_frame, "Room Heartbeat"):
+                    break
+
+        threading.Thread(target=base_heartbeat, daemon=True).start()
+        threading.Thread(target=room_heartbeat, daemon=True).start()
+        print(f"💓 [{self.uid}] Heartbeats started (Base: 25s, Room: 20s)")
+        log_message(self.uid, "Heartbeats started")
+
+    def on_message(self, ws, msg):
+        try:
+            if isinstance(msg, bytes):
+                log_message(self.uid, f"BINARY: {msg.hex()[:300]}...")
+            else:
+                log_message(self.uid, f"TEXT: {str(msg)[:300]}")
+        except Exception:
+            pass
+
+    def on_ping(self, ws, data):
+        try:
+            if self.running and not self.session_stop.is_set():
+                with self.ws_lock:
+                    if self.running and not self.session_stop.is_set() and self.ws is ws:
+                        ws.send(data, opcode=websocket.ABNF.OPCODE_PONG)
+        except Exception:
+            pass
+
+    def on_error(self, ws, err):
+        print(f"⚠️ [{self.uid}] Error: {err}")
+        log_message(self.uid, f"Error: {err}")
+        self.connected = False
+        self.session_stop.set()
+
+    def on_close(self, ws, close_status_code, close_msg):
+        print(f"❌ [{self.uid}] Disconnected (code={close_status_code})")
+        log_message(self.uid, f"Disconnected (code={close_status_code}, msg={close_msg})")
+        self.connected = False
+        self.session_stop.set()
+        self.schedule_reconnect()
+
+    def schedule_reconnect(self):
+        if not self.running or is_restarting():
+            return
+        with self.state_lock:
+            if self.reconnect_scheduled:
+                return
+            self.reconnect_scheduled = True
+
+        def _worker():
+            print(f"🔄 [{self.uid}] Reconnecting in {RECONNECT_DELAY} seconds...")
+            log_message(self.uid, f"Reconnecting in {RECONNECT_DELAY}s...")
+            time.sleep(RECONNECT_DELAY)
+            with self.state_lock:
+                self.reconnect_scheduled = False
+            if self.running and not is_restarting():
+                self.start()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def start(self):
+        if not self.running:
+            return
+        if not (self.join_frame and self.base_online_frame and self.room_online_frame):
+            if not self.prepare_frames():
+                print(f"❌ [{self.uid}] Cannot start")
+                return
+
+        headers = {
+            "X-Auth-Token": self.auth_token,
+            "X-DeviceId": self.device_id,
+            "X-DeviceType": "Google Pixel 4",
+            "X-App-Name": "olaparty",
+            "X-OsType": "android",
+            "X-CpuArch": "aarch64",
+            "X-App-Channel": "official",
+            "X-Sdk-Ver": "30",
+            "X-SimCIso": "in",
+            "X-Client-Net": "1",
+            "X-BuildCode": "3185",
+            "X-App-LastVer": "",
+            "X-Apk-Abi": "abi64",
+            "X-Lang": "en_in",
+            "X-App-Ver": "52303",
+            "X-App-Real-Ver": "52303",
+            "X-Os-Ver": "11",
+            "X-Pcid": f"115292150462477{str(self.uid)[-4:]}",
+            "X-Request-WsId": str(int(time.time() * 1000)),
+            "X-Last-Seqid": "0",
+            "Origin": "https://i-875.olaparty.com",
+            "User-Agent": "com.live.party/3185 (Linux; U; Android 11; en_IN; Pixel 4; Build/RD2A.211001.002; Cronet/93.0.4533.0)",
+        }
+
+        try:
+            ws_app = websocket.WebSocketApp(
+                WS_URL,
+                header=headers,
+                on_open=self.on_open,
+                on_message=self.on_message,
+                on_ping=self.on_ping,
+                on_error=self.on_error,
+                on_close=self.on_close,
+            )
+            with self.ws_lock:
+                self.ws = ws_app
+
+            ws_app.run_forever(ping_interval=20, ping_timeout=10)
+        except Exception as e:
+            print(f"⚠️ [{self.uid}] Connection error: {e}")
+            log_message(self.uid, f"Connection error: {e}")
+            self.connected = False
+            self.session_stop.set()
+            if self.running and not is_restarting():
+                self.schedule_reconnect()
+
+    def stop(self):
+        self.running = False
+        self.connected = False
+        self.session_stop.set()
+        with self.ws_lock:
+            ws_ref = self.ws
+            self.ws = None
+        if ws_ref:
+            try:
+                ws_ref.close()
+            except Exception:
+                pass
+        print(f"🛑 [{self.uid}] Stopped")
+        log_message(self.uid, "Bot stopped")
+
+
+# ==================== BOT MANAGER & AUTO RESTART ====================
+def create_and_start_bots():
+    global active_bots
+
+    room_id = os.environ.get("ROOM_ID", DEFAULT_ROOM_ID)
+    room_token = os.environ.get("ROOM_TOKEN", DEFAULT_ROOM_TOKEN)
+
+    try:
+        bot_count = int(os.environ.get("BOT_COUNT", len(ACCOUNTS)))
+        if bot_count < 1 or bot_count > len(ACCOUNTS):
+            bot_count = len(ACCOUNTS)
+    except Exception:
+        bot_count = len(ACCOUNTS)
+
+    selected_accounts = ACCOUNTS[:bot_count]
+    print(f"📍 Room ID: {room_id}")
+    print(f"🤖 Starting {bot_count} bots...")
+
+    new_bots = []
+    for idx, acc in enumerate(selected_accounts, 1):
+        uid = acc.get("uid", f"acc_{idx}")
+        print(f"🔄 Bot {idx}/{bot_count} (UID: {uid}) starting...")
+        bot = OlaPartyBot(acc, room_id, room_token)
+        threading.Thread(target=bot.start, daemon=True).start()
+        new_bots.append(bot)
+        time.sleep(3)
+
+    with bots_lock:
+        active_bots = new_bots
+
+    print(f"✅ {len(new_bots)} bots deployed\n")
+
+
+def stop_all_bots():
+    with bots_lock:
+        old = list(active_bots)
+    print(f"🛑 Stopping {len(old)} bots...")
+    for b in old:
+        try:
+            b.stop()
+        except Exception as e:
+            print(f"⚠️ stop error for {b.uid}: {e}")
+    time.sleep(3)
+
+
+def restart_all_bots(trigger="auto"):
+    global last_restart_time, restart_in_progress
+
+    with restart_lock:
+        if restart_in_progress:
+            print("⚠️ Restart already in progress, skipping...")
+            return
+        restart_in_progress = True
+
+    try:
+        print("\n" + "=" * 70)
+        print(f"♻️  RESTARTING ALL BOTS ({trigger.upper()}) @ {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}")
+        print("=" * 70)
+
+        stop_all_bots()
+
+        print(f"⏳ Waiting {RESTART_GAP}s before restart...")
+        time.sleep(RESTART_GAP)
+
+        create_and_start_bots()
+
+        last_restart_time = datetime.now(IST)
+        print(f"✅ Restart complete @ {last_restart_time.strftime('%Y-%m-%d %H:%M:%S IST')}")
+        print("=" * 70 + "\n")
+    except Exception as e:
+        print(f"❌ Restart error: {e}")
+    finally:
+        with restart_lock:
+            restart_in_progress = False
+
+
+def auto_restart_scheduler():
+    print(f"⏰ Auto-restart scheduler started. Daily at {RESTART_HOUR:02d}:{RESTART_MINUTE:02d} IST")
+    while True:
+        try:
+            next_run = get_next_restart_time()
+            wait_seconds = (next_run - datetime.now(IST)).total_seconds()
+            while wait_seconds > 0:
+                chunk = min(60, wait_seconds)
+                time.sleep(chunk)
+                wait_seconds -= chunk
+                now = datetime.now(IST)
+                if now.hour == RESTART_HOUR and now.minute == RESTART_MINUTE:
+                    break
+            restart_all_bots(trigger="auto-4am")
+        except Exception as e:
+            print(f"⚠️ Scheduler error: {e}, retrying in 60s")
+            time.sleep(60)
 
 
 # ==================== MAIN ====================
 def main():
-  print("\n" + "=" * 70)
-  print("🤖 OLA PARTY BOT - 24/7 LOOP + AUTO RESTART")
-  print("=" * 70)
-  print(f"📱 Total Accounts: {len(ACCOUNTS)}")
-  print(f"⏰ Daily auto-restart: {RESTART_HOUR:02d}:{RESTART_MINUTE:02d} IST")
-  print("=" * 70 + "\n")
+    print("\n" + "=" * 70)
+    print("🤖 OLA PARTY BOT - 24/7 LOOP + AUTO RESTART")
+    print("=" * 70)
+    print(f"📱 Total Accounts: {len(ACCOUNTS)}")
+    print(f"⏰ Daily auto-restart: {RESTART_HOUR:02d}:{RESTART_MINUTE:02d} IST")
+    print("=" * 70 + "\n")
 
-  threading.Thread(target=keep_alive, daemon=True).start()
-  time.sleep(2)
-  threading.Thread(target=auto_restart_scheduler, daemon=True).start()
-  create_and_start_bots()
+    threading.Thread(target=keep_alive, daemon=True).start()
+    time.sleep(2)
+    threading.Thread(target=auto_restart_scheduler, daemon=True).start()
+    create_and_start_bots()
 
-  try:
-    while True:
-      time.sleep(60)
-      with bots_lock:
-        total = len(active_bots)
-        connected = sum(1 for b in active_bots if b.connected)
-      next_r = get_next_restart_time().strftime("%H:%M IST")
-      print(f"📊 Status: {connected}/{total} connected | Next restart: {next_r}")
-  except KeyboardInterrupt:
-    print("\n🛑 Stopping all bots...")
-    stop_all_bots()
-    print("✅ All bots stopped. Goodbye!")
+    try:
+        while True:
+            time.sleep(60)
+            with bots_lock:
+                total = len(active_bots)
+                connected = sum(1 for b in active_bots if b.connected)
+            next_r = get_next_restart_time().strftime("%H:%M IST")
+            print(f"📊 Status: {connected}/{total} connected | Next restart: {next_r}")
+    except KeyboardInterrupt:
+        print("\n🛑 Stopping all bots...")
+        stop_all_bots()
+        print("✅ All bots stopped. Goodbye!")
 
 
 if __name__ == "__main__":
-  main()
+    main()
