@@ -541,11 +541,13 @@ def restart_all_bots(trigger="auto"):
     time.sleep(RESTART_GAP)
     create_and_start_bots()
 
-    last_restart_time = datetime.now(IST)
-    print(
-        f"✅ Restart complete @ {last_restart_time.strftime('%Y-%m-%d %H:%M:%S"
-        " IST')}"
+         last_restart_time = datetime.now(IST)
+     print(
+         f"✅ Restart complete @ "
+         f"{last_restart_time.strftime('%Y-%m-%d %H:%M:%S')} IST"
     )
+    
+
     print("=" * 70 + "\n")
   except Exception as e:
     print(f"❌ Restart error: {e}")
